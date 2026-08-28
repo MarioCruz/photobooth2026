@@ -97,10 +97,11 @@ sessions are still waiting.
 ## One-time AWS setup
 
 Requires the AWS CLI configured with a profile that can create S3/IAM
-resources (this project used a profile named `PITA`).
+resources. The `deploy/` scripts default to a profile named `PITA`; point
+them at yours with `PROFILE=<name>`:
 
 ```
-./deploy/setup_aws.sh
+PROFILE=myadmin ./deploy/setup_aws.sh
 ```
 
 This creates the S3 bucket (static website hosting + public-read objects
@@ -181,7 +182,7 @@ design.
 Clearing an event's photos:
 
 ```
-aws s3 rm s3://<bucket>/<slug>/ --recursive --profile PITA
+aws s3 rm s3://<bucket>/<slug>/ --recursive --profile <admin-profile>
 ssh admin@PhotoBooth.local "rm -f photobooth2026/pics/*.jpg photobooth2026/pics/pending_uploads.json"
 ```
 

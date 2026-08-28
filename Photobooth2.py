@@ -24,7 +24,7 @@ from PIL import Image, ImageTk
 import pending
 import screens
 from camera import capture_images
-from collage import save_collage
+from collage import save_collage, stamp_logo
 from gallery import GalleryUploader
 
 RETRY_INTERVAL_MS = 2 * 60 * 1000  # re-attempt any queued uploads every 2 minutes
@@ -36,6 +36,8 @@ EVENT_POLL_MS = 100  # how often the Tk thread drains events from other threads
 NET_CHECK_MS = 20 * 1000  # how often to re-test that S3 is reachable
 OK = "#4ade80"  # online
 COLLAGE_SAVE_SIZE = (2048, 1536)  # the 4-up grid, saved and uploaded as its own photo
+PHOTO_LOGO_WIDTH = 0.15  # logo width as a fraction of the photo's, lower-right of each shot
+COLLAGE_LOGO_WIDTH = 0.22  # one logo over the middle of the 4-up, not four small corner ones
 # Set from several state transitions, so keep it in one place.
 BUTTON_IDLE_TEXT = "Push Button to Take Photos"
 
@@ -342,7 +344,6 @@ def start_session():
             on_countdown=on_countdown,
             on_preview=on_preview,
             on_shot=on_shot,
-            logo_path=LOGO_PATH,
             session_id=state["session_id"],
             preview_size=PREVIEW_SIZE,
         )
@@ -359,9 +360,17 @@ def start_session():
     # whole strip as one image. It rides along as the session's last photo, so
     # it uploads, retries and appears in the gallery like any other. Failing to
     # build it must not cost anyone their actual photos.
+    # The shots are still unbranded here, so the grid is clean and gets one
+    # logo over its centre; the shots themselves are stamped in the upload
+    # thread (see _upload_worker).
     try:
-        files = files + [save_collage(files, f"pics/{state['session_id']}-collage.jpg",
-                                      size=COLLAGE_SAVE_SIZE)]
+        collage_path = save_collage(files, f"pics/{state['session_id']}-collage.jpg",
+                                    size=COLLAGE_SAVE_SIZE)
+        try:
+            stamp_logo(collage_path, LOGO_PATH, COLLAGE_LOGO_WIDTH, anchor="center")
+        except Exception as e:
+            print(f"collage logo failed, keeping the plain collage: {e}")
+        files = files + [collage_path]
     except Exception as e:
         print(f"collage save failed, continuing with individual photos: {e}")
 
@@ -396,6 +405,17 @@ def show_reveal(status):
 
 
 def _upload_worker(session_id, files):
+    # Brand the individual shots here, off the UI thread. Doing it during
+    # capture put four corner logos into the collage (which is built from
+    # these files); doing it before the reveal would hold a blank screen for
+    # several seconds on a Pi 3A+. The reveal redraws from disk on each
+    # status change, so the logo simply shows up on the next redraw.
+    for path in files:
+        if not path.endswith("-collage.jpg"):
+            try:
+                stamp_logo(path, LOGO_PATH, PHOTO_LOGO_WIDTH)
+            except Exception as e:
+                print(f"logo stamp failed for {path}: {e}")
     try:
         url = uploader.upload_session(files, session_id=session_id)
         events.put(("upload", session_id, files, "ok", url))

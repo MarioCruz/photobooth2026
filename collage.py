@@ -2,6 +2,7 @@
 on-screen right after capture, before the QR code."""
 
 import math
+import os
 
 from PIL import Image
 
@@ -66,3 +67,33 @@ def make_collage(image_paths, max_size, gap=12, bg=(20, 20, 20)):
         collage.paste(thumb, (x, y))
 
     return collage
+
+
+def stamp_logo(image_path, logo_path, width_frac, anchor="bottom-right"):
+    """Paste a PNG logo onto the photo at image_path, in place.
+
+    The logo is scaled to width_frac of the photo's width, keeping its own
+    aspect ratio (scaling width and height separately squashed any logo
+    that wasn't the photo's shape). anchor is "bottom-right" (inset 2%) or
+    "center". The file is rewritten atomically so a reader that opens it
+    mid-stamp -- the reveal redraws from disk -- never sees a half-written
+    JPEG. A blank or missing logo_path is a no-op, so an event without a
+    logo just works."""
+    if not logo_path or not os.path.exists(logo_path):
+        return
+    # paste-with-mask works on an RGB canvas; converting an 8MP photo to
+    # RGBA first would cost an extra 8MB on the 512MB Pi for nothing.
+    photo = Image.open(image_path).convert("RGB")
+    logo = Image.open(logo_path).convert("RGBA")
+    target_w = max(1, int(photo.width * width_frac))
+    target_h = max(1, int(logo.height * target_w / logo.width))
+    logo = logo.resize((target_w, target_h), Image.LANCZOS)
+    if anchor == "center":
+        position = ((photo.width - target_w) // 2, (photo.height - target_h) // 2)
+    else:
+        margin = int(photo.width * 0.02)  # same visual inset at any resolution
+        position = (photo.width - target_w - margin, photo.height - target_h - margin)
+    photo.paste(logo, position, logo)
+    tmp = image_path + ".tmp"
+    photo.save(tmp, "JPEG", quality=92)
+    os.replace(tmp, image_path)

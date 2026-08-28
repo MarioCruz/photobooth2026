@@ -8,13 +8,19 @@ photos. No email, no Twitter/X — photos go straight to S3.
 Successor to [Photobooth2023](https://github.com/MarioCruz/Photobooth2023)
 (archived), which emailed photos instead.
 
+**Release 1.0** (2026-08-28): the version that ran its first real events —
+a birthday party and Moonlighter FabLab's tenth anniversary.
+
 ## How it works
 
 1. `Photobooth2.py` runs the Tkinter UI on the Pi and drives the camera
    (`camera.py`, using `picamera2`).
-2. Captured photos are saved locally to `pics/<session-id>-<n>.jpg` first,
-   then uploaded to S3 under `s3://<bucket>/<event-slug>/photos/`
-   (`gallery.py`), and added to a shared `manifest.json` for that event.
+2. Captured photos are saved locally to `pics/<session-id>-<n>.jpg` first.
+   A 4-up collage of the session (`collage.py`) is saved beside them as
+   `<session-id>-collage.jpg`, and the event logo, if one is configured,
+   is stamped onto everything (see below). All five files are then uploaded
+   to S3 under `s3://<bucket>/<event-slug>/photos/` (`gallery.py`) and
+   added to a shared `manifest.json` for that event.
 3. A QR code (`qr.py`) encodes a link to the static gallery page
    (`website/`), e.g.
    `https://booth.mariothemaker.com/?event=<slug>&session=<id>`.
@@ -49,6 +55,28 @@ booth. Over HTTPS the viewer shows a one-tap **Save photo** button
 (`navigator.share`, which opens the native share sheet). That API requires
 a secure context, so over plain HTTP the button hides itself and the
 viewer explains the press-and-hold gesture instead.
+
+## Event logo on the photos
+
+Set `[camera] logo_path` in `config.ini` to a PNG (transparency respected)
+and every photo gets it stamped on, scaled to the photo's own width so it
+looks the same at any resolution:
+
+- each individual shot: small, in the lower-right corner
+  (`PHOTO_LOGO_WIDTH`, 15% of the photo's width);
+- the 4-up collage: one larger logo over the centre, where the four tiles
+  meet (`COLLAGE_LOGO_WIDTH`, 22%) — not four little corner copies.
+
+Both fractions are constants at the top of `Photobooth2.py`. Leave
+`logo_path` blank for an unbranded event.
+
+The collage is built from the clean shots and stamped straight away; the
+shots themselves are stamped in the background upload thread rather than
+during capture, so the reveal appears immediately and the logo shows up on
+the next redraw. Files are rewritten atomically, so nothing ever reads a
+half-written JPEG. The stamp keeps the logo's aspect ratio (an earlier
+version scaled width and height separately and squashed anything that
+wasn't the photo's shape).
 
 ## If the upload fails
 
@@ -116,7 +144,7 @@ pip install -r requirements.txt
 library — replaces the deprecated `picamera` this project used to use).
 
 Fill in `config.ini` (event name/title, AWS bucket + region + credentials,
-website base URL), then run:
+website base URL, optional logo PNG), then run:
 
 ```
 python3 Photobooth2.py
@@ -130,7 +158,10 @@ hardware.
 ## Changing/adding an event
 
 Edit `[event]` in `config.ini` on the Pi and restart the app
-(`pkill -f 'Photobooth2[.]py'` — the kiosk relaunches itself):
+(`pkill -f 'Photobooth2[.]py'` — the kiosk relaunches itself; the brackets
+stop `pkill` matching its own command line, so keep it as its own command
+and don't mention `Photobooth2.py` literally elsewhere in the same one-liner
+or it kills your shell instead):
 
 - `slug` — **leave blank to start a new event**; the app generates an
   unguessable code and saves it back to `config.ini` on next start. Set it

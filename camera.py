@@ -32,21 +32,6 @@ def _fit(size, box):
     return (max(1, int(size[0] * scale)), max(1, int(size[1] * scale)))
 
 
-def _apply_logo(image_path, logo_path):
-    if not logo_path or not os.path.exists(logo_path):
-        return
-    photo = Image.open(image_path).convert("RGBA")
-    logo = Image.open(logo_path).convert("RGBA")
-    logo_resized = logo.resize((int(photo.width * 0.25), int(photo.height * 0.25)))
-    margin = 30
-    position = (
-        photo.width - logo_resized.width - margin,
-        photo.height - logo_resized.height - margin,
-    )
-    photo.paste(logo_resized, position, logo_resized)
-    photo.convert("RGB").save(image_path)
-
-
 def _run_sequence(
     num_images, grab_frame, take_photo, on_countdown, on_preview, on_shot, warmup, hold
 ):
@@ -85,7 +70,7 @@ def _run_sequence(
 
 
 def _capture_with_picamera2(
-    num_images, resolution, preview_size, on_countdown, on_preview, on_shot, logo_path, session_id
+    num_images, resolution, preview_size, on_countdown, on_preview, on_shot, session_id
 ):
     picam2 = Picamera2()
     try:
@@ -131,7 +116,6 @@ def _capture_with_picamera2(
         def take_photo(i):
             path = f"pics/{session_id}-{i}.jpg"
             picam2.switch_mode_and_capture_file(still_config, path)
-            _apply_logo(path, logo_path)
             shot = load_scaled(path, preview_size)  # never decodes the full 8MP frame
             shot.thumbnail(preview_size)
             return path, shot
@@ -156,7 +140,7 @@ def _capture_with_picamera2(
 
 
 def _capture_with_mock(
-    num_images, resolution, preview_size, on_countdown, on_preview, on_shot, logo_path, session_id
+    num_images, resolution, preview_size, on_countdown, on_preview, on_shot, session_id
 ):
     os.makedirs("pics", exist_ok=True)
     t0 = time.monotonic()
@@ -179,7 +163,6 @@ def _capture_with_mock(
     def take_photo(i):
         path = f"pics/{session_id}-{i}.jpg"
         synth(resolution, f"MOCK PHOTO {i + 1}").save(path)
-        _apply_logo(path, logo_path)
         shot = Image.open(path).resize(preview_size, Image.BILINEAR)
         return path, shot
 
@@ -195,7 +178,6 @@ def capture_images(
     on_countdown=None,
     on_preview=None,
     on_shot=None,
-    logo_path=None,
     session_id=None,
     preview_size=None,
 ):
@@ -215,5 +197,5 @@ def capture_images(
     preview_size = preview_size or _fit(resolution, (960, 540))
     impl = _capture_with_picamera2 if HAVE_PICAMERA2 else _capture_with_mock
     return impl(
-        num_images, resolution, preview_size, on_countdown, on_preview, on_shot, logo_path, session_id
+        num_images, resolution, preview_size, on_countdown, on_preview, on_shot, session_id
     )

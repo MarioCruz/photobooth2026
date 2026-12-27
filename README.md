@@ -8,8 +8,11 @@ photos. No email, no Twitter/X — photos go straight to S3.
 Successor to [Photobooth2023](https://github.com/MarioCruz/Photobooth2023)
 (archived), which emailed photos instead.
 
-**Release 1.0** (2026-08-28): the version that ran its first real events —
-a birthday party and Moonlighter FabLab's tenth anniversary.
+**Release 1.0** (2026-08-28) ran the first real events: a birthday
+party and Moonlighter FabLab's tenth anniversary. The current reliability
+update was deployed and tested on the Pi for New Year's Eve 2027; it adds
+durable capture recovery, explicit production camera mode, retry ownership,
+and hardware-free regression tests.
 
 ## How it works
 
@@ -32,12 +35,12 @@ a birthday party and Moonlighter FabLab's tenth anniversary.
 The booth screen shows the whole-event QR while it waits for the next
 guest, then that guest's own QR after their photos upload.
 
-Each event is just a folder (S3 key prefix) inside one bucket — no need to
-create a new bucket per event, just change `[event] name` in `config.ini`.
-The actual S3 path/URL uses a random, unguessable per-event `slug`
-(auto-generated and saved into `config.ini` the first time an event runs),
-not the human-readable name — that's what keeps one event's shared public
-gallery from being browsable by anyone who wasn't at that event.
+Each event is a folder (S3 key prefix) inside one bucket. Starting a new
+event means updating `[event] name`, `title`, and `hashtag`, then leaving
+`slug` blank before restarting the booth. The app generates and persists a
+random, unguessable slug; that slug, rather than the human-readable name,
+becomes the S3 prefix and gallery access link. One event therefore cannot be
+browsed from another event's link.
 
 ## Photos, thumbnails and the gallery
 
@@ -72,27 +75,31 @@ Both fractions are constants at the top of `Photobooth2.py`. Leave
 
 The collage is built from the clean shots and stamped straight away; the
 shots themselves are stamped in the background upload thread rather than
-during capture, so the reveal appears immediately and the logo shows up on
-the next redraw. Files are rewritten atomically, so nothing ever reads a
-half-written JPEG. The stamp keeps the logo's aspect ratio (an earlier
-version scaled width and height separately and squashed anything that
-wasn't the photo's shape).
+during capture, so the reveal appears immediately. Each stamped JPEG carries
+an EXIF marker, making branding idempotent after a crash or retry. Files are
+rewritten atomically, so nothing reads a half-written JPEG. If a configured
+logo is invalid, the booth shows a persistent operator warning but still
+uploads the photos.
 
 ## If the upload fails
 
-Photos always land on local disk in `pics/` before anything is uploaded.
-Every session is journaled to `pics/pending_uploads.json` *before* its
-upload starts and cleared only once S3 confirms it, so a crash or power
-cut mid-upload can't orphan photos — the retry loop picks them up on the
-next pass or the next boot. The queue is written atomically and validated
-on load, so a half-written file can't stop the booth from starting.
+Photos always land on local disk before upload. Completed and partially
+completed sessions are preserved, including shots captured before a later
+camera or preview failure. Every session is journaled to
+`pics/pending_uploads.json` before upload and cleared only after S3 confirms
+it.
 
-If the upload fails (e.g. venue wifi drops), the guest sees "saved, upload
-pending" rather than a dead-end error, and the app retries every 2 minutes
-and again on startup — no one needs to touch the Pi. A slow upload never
-holds the booth against the next guest: after a grace period it returns to
-idle and finishes in the background. A label on screen shows how many
-sessions are still waiting.
+Queue writes use atomic replacement plus file and directory `fsync`, and a
+latest-generation backup is retained. A malformed primary recovers from that
+backup; unrecoverable corruption remains visible instead of silently becoming
+an empty queue. Retries require every expected file, claim exclusive ownership
+of the session, and re-read the queue after claiming so a stale snapshot cannot
+resend a foreground upload.
+
+If venue wifi drops, the guest sees "saved, upload pending" and the booth
+retries every 2 minutes and at startup. A slow upload releases the booth after
+a grace period. Queue, storage, missing-file, and best-effort branding problems
+remain visible as operator warnings. The local files are retained as backup.
 
 ## One-time AWS setup
 
@@ -157,9 +164,33 @@ libcamera is unavailable, the booth reports a camera error instead of uploading
 placeholder images to the live gallery.
 
 Run the hardware-free reliability tests with:
+
 ```
 python3 -m unittest discover -s tests -v
 ```
+
+The tests cover partial captures, camera cleanup, explicit mock mode, queue
+backup/recovery and power-loss semantics, complete-file retries, idempotent
+branding, upload ownership, operator warnings, and capture-time gallery order.
+
+## Updating the deployed Pi
+
+Keep `config.ini`, `pics/`, and event-specific assets out of Git. For a clean
+Pi checkout, deploy a tested commit with:
+
+```
+ssh admin@photobooth.local
+cd ~/photobooth2026
+git fetch origin
+git pull --ff-only
+python3 -m unittest discover -s tests -v
+pkill -f 'Photobooth2[.]py'
+```
+
+The kiosk launcher starts a new process automatically. Confirm the new PID and,
+for a release that changes camera or upload behavior, run a real capture plus a
+read-only or disposable-prefix S3 check before the event. Back up the deployed
+files first if the Pi working tree is dirty; never overwrite `config.ini`.
 
 ## Changing/adding an event
 
@@ -184,15 +215,40 @@ they live in `config.ini` (gitignored) and, for convenience, a gitignored
 exists nowhere else — there is no way to list events from the bucket, by
 design.
 
-Clearing an event's photos:
+### Archiving local photos between events
+
+A new slug starts a new S3 gallery; the previous S3 event does not need to be
+deleted. Before switching, require an empty pending queue, then move the local
+photo directory into a dated archive instead of deleting it:
 
 ```
-aws s3 rm s3://<bucket>/<slug>/ --recursive --profile <admin-profile>
-ssh admin@PhotoBooth.local "rm -f photobooth2026/pics/*.jpg photobooth2026/pics/pending_uploads.json"
+ssh admin@photobooth.local
+cd ~/photobooth2026
+python3 - <<'PY'
+import json
+from pathlib import Path
+p = Path("pics/pending_uploads.json")
+records = json.loads(p.read_text()) if p.exists() else []
+assert records == [], f"{len(records)} upload(s) still pending"
+PY
+archive=~/photobooth-event-archives/<old-event>-$(date +%Y%m%d-%H%M%S)
+mkdir -p "$archive"
+cp -a config.ini "$archive/config.ini.before"
+logo=$(python3 - <<'PY'
+import configparser
+p = configparser.ConfigParser(); p.read("config.ini")
+print(p.get("camera", "logo_path", fallback=""))
+PY
+)
+[ -z "$logo" ] || cp -a "$logo" "$archive/"
+mv pics "$archive/pics"
+mkdir pics
 ```
 
-Local photos accumulate in `pics/` as the only backup until each one
-reaches S3, so clear them only once the gallery has what you want.
+Then update the `[event]` values, blank `slug`, select the event logo, and
+restart. Record the generated slug and archive path in the gitignored
+`EVENTS.local.md`. Permanent S3 deletion, if ever required, is a separate admin
+action and should happen only after verifying the archive.
 
 ![pi-camera-attached](https://user-images.githubusercontent.com/1426877/227970625-08ccf26c-f8ca-4326-8524-e4d1b1b046fe.jpg)
 Photo from Raspberry Pi Foundation

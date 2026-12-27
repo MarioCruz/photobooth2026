@@ -16,6 +16,7 @@ import os
 import queue
 import socket
 import threading
+import time
 import tkinter as tk
 import uuid
 
@@ -23,9 +24,15 @@ from PIL import Image, ImageTk
 
 import pending
 import screens
-from camera import capture_images
-from collage import save_collage, stamp_logo
+from camera import CaptureSequenceError, capture_images
+from collage import (
+    individual_photo_paths,
+    save_collage,
+    stamp_logo,
+    stamp_logos_best_effort,
+)
 from gallery import GalleryUploader
+from runtime_state import StickyAlert, UploadClaims, claimed_current_record
 
 RETRY_INTERVAL_MS = 2 * 60 * 1000  # re-attempt any queued uploads every 2 minutes
 COLLAGE_DISPLAY_MS = 15 * 1000  # show the just-taken photos before the QR code
@@ -75,6 +82,7 @@ RESOLUTION = (
     config.getint("camera", "resolution_height", fallback=1080),
 )
 LOGO_PATH = config.get("camera", "logo_path", fallback="") or None
+MOCK_CAMERA = config.getboolean("camera", "mock_camera", fallback=False)
 BUTTON_PIN = config.getint("camera", "button_pin", fallback=17)
 
 uploader = GalleryUploader(config)
@@ -89,8 +97,11 @@ events = queue.Queue()
 # pending.py *before* uploading (so a crash can't orphan them), which means
 # the periodic retry would otherwise re-upload a session still in flight --
 # doubling traffic on the very wifi that's already struggling.
-_uploading = set()
-_uploading_lock = threading.Lock()
+_upload_claims = UploadClaims()
+
+# A queue-less failure needs operator action. Keep it visible when a later
+# session is active, then restore it the next time the booth returns idle.
+_operator_alert = StickyAlert()
 
 try:
     from gpiozero import Button as GPIOButton
@@ -265,6 +276,9 @@ state = {
     "files": [],
     "upload": None,  # None while in flight, else ("ok", url) or ("fail", error)
     "collage_done": False,
+    "captured_at": None,
+    "capture_warning": None,
+    "queue_persisted": False,
 }
 
 
@@ -279,15 +293,32 @@ def cancel_timers():
 
 
 def refresh_pending_status():
-    n = len(pending.load())
-    set_status(f"{n} session(s) waiting to upload…" if n else "")
+    try:
+        count = len(pending.load())
+    except pending.PendingQueueError as exc:
+        _operator_alert.set(f"Upload queue problem: {exc}")
+        set_status(_operator_alert.get(), ERR)
+        return
+    if _operator_alert.get():
+        set_status(_operator_alert.get(), ERR)
+    else:
+        set_status(f"{count} session(s) waiting to upload…" if count else "")
 
 
 def go_idle():
     cancel_timers()
     hide_overlay()  # belt and braces if a session ended unusually
     set_headline(HEADLINE_IDLE)
-    state.update(phase="idle", session_id=None, files=[], upload=None, collage_done=False)
+    state.update(
+        phase="idle",
+        session_id=None,
+        files=[],
+        upload=None,
+        collage_done=False,
+        captured_at=None,
+        capture_warning=None,
+        queue_persisted=False,
+    )
     show(screens.render_qr_screen(
         STAGE, PARTY_GALLERY_URL,
         "Scan to see everyone's photos from the party",
@@ -330,13 +361,21 @@ def start_session():
         return  # ignore presses while capturing/uploading
     cancel_timers()
     state.update(
-        phase="capturing", session_id=uuid.uuid4().hex[:8], files=[], upload=None, collage_done=False
+        phase="capturing",
+        session_id=uuid.uuid4().hex[:8],
+        files=[],
+        upload=None,
+        collage_done=False,
+        captured_at=time.time(),
+        capture_warning=None,
+        queue_persisted=False,
     )
     button_take_photos.config(state=tk.DISABLED, text="Taking photos…")
     set_status("")
     live.update(frame=None, count=None, label="Get ready!")
     _redraw_live()
 
+    capture_warning = None
     try:
         files = capture_images(
             NUM_PHOTOS,
@@ -346,84 +385,118 @@ def start_session():
             on_shot=on_shot,
             session_id=state["session_id"],
             preview_size=PREVIEW_SIZE,
+            mock_camera=MOCK_CAMERA,
         )
-    except Exception as e:
+    except CaptureSequenceError as exc:
+        # Preserve and upload every JPEG that reached disk before the camera,
+        # preview callback, or cleanup failed.
+        files = exc.files
+        capture_warning = str(exc.cause)
+    except Exception as exc:
         hide_overlay()
-        set_status(f"Camera problem: {e}", ERR)
+        set_status(f"Camera problem: {exc}", ERR)
         state["phase"] = "notice"
         schedule(FAILURE_NOTICE_MS, go_idle)
         return
 
     hide_overlay()
 
-    # Save the 4-up grid as a photo in its own right, so guests can share the
-    # whole strip as one image. It rides along as the session's last photo, so
-    # it uploads, retries and appears in the gallery like any other. Failing to
-    # build it must not cost anyone their actual photos.
-    # The shots are still unbranded here, so the grid is clean and gets one
-    # logo over its centre; the shots themselves are stamped in the upload
-    # thread (see _upload_worker).
+    # Build a shareable grid, but never sacrifice the individual shots if
+    # collage generation or logo stamping fails.
     try:
-        collage_path = save_collage(files, f"pics/{state['session_id']}-collage.jpg",
-                                    size=COLLAGE_SAVE_SIZE)
+        collage_path = save_collage(
+            files, f"pics/{state['session_id']}-collage.jpg", size=COLLAGE_SAVE_SIZE
+        )
         try:
             stamp_logo(collage_path, LOGO_PATH, COLLAGE_LOGO_WIDTH, anchor="center")
-        except Exception as e:
-            print(f"collage logo failed, keeping the plain collage: {e}")
+        except Exception as exc:
+            print(f"collage logo failed, keeping the plain collage: {exc}")
         files = files + [collage_path]
-    except Exception as e:
-        print(f"collage save failed, continuing with individual photos: {e}")
+    except Exception as exc:
+        print(f"collage save failed, continuing with individual photos: {exc}")
 
-    # Journal the complete capture immediately. Rendering or process failure
-    # after this point cannot orphan the session from startup retries.
-    pending.add(state["session_id"], uploader.event_slug, files)
-    state.update(phase="collage", files=files)
-    # Show the individual shots, not the collage file that was just built from
-    # them -- otherwise the reveal is a grid containing a picture of itself.
-    # The 2x2 leaves margins on a 16:9 screen, but it shows each photo whole,
-    # which is the point of the reveal. A row of four fills the width but only
-    # by centre-cropping to portrait, which turned a wide shot into four
-    # near-identical slices.
-    show_reveal("Uploading your photos…")
+    session_id = state["session_id"]
+    captured_at = state["captured_at"]
+
+    # Claim the session before journaling or rendering. The retry thread can
+    # never race ahead and upload unbranded files during this interval.
+    if not _upload_claims.claim(session_id):
+        raise RuntimeError(f"session {session_id} is already uploading")
+
+    queue_error = None
+    try:
+        pending.add(session_id, uploader.event_slug, files, captured_at=captured_at)
+        queue_persisted = True
+    except pending.PendingQueueError as exc:
+        # The JPEGs are already on disk. Continue the direct upload and keep
+        # the booth usable, but make the loss of automatic retry explicit.
+        queue_persisted = False
+        queue_error = str(exc)
+        _operator_alert.set(f"Upload queue problem: {exc}")
+        print(f"could not journal session {session_id}: {exc}")
+
+    state.update(
+        phase="collage",
+        files=files,
+        capture_warning=capture_warning,
+        queue_persisted=queue_persisted,
+    )
+    if queue_error:
+        reveal_status = "Storage warning — attempting direct upload"
+    elif capture_warning:
+        reveal_status = f"Camera stopped early — saving {len(individual_photo_paths(files))} photo(s)"
+    else:
+        reveal_status = "Uploading your photos…"
+    show_reveal(reveal_status)
     button_take_photos.config(text="Uploading…")
-    set_status("Uploading your photos…")
-    with _uploading_lock:
-        _uploading.add(state["session_id"])
-    threading.Thread(target=_upload_worker, args=(state["session_id"], files), daemon=True).start()
+    set_status(f"Upload queue problem: {queue_error}" if queue_error else "Uploading your photos…",
+               ERR if queue_error else WARN)
+
+    worker = threading.Thread(
+        target=_upload_worker,
+        args=(session_id, files, captured_at, queue_persisted),
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except Exception as exc:
+        _upload_claims.release(session_id)
+        state["upload"] = ("fail", exc)
     schedule(COLLAGE_DISPLAY_MS, _collage_done)
 
 
 def show_reveal(status):
-    """Redraw the reveal with a new status line. The footer is covered while
-    this is up, so the upload's progress has to live on the overlay itself."""
-    files = state["files"]
-    photos = files[:-1] if len(files) > 1 else files
+    """Redraw the reveal with a new status line."""
+    photos = individual_photo_paths(state["files"])
     if not photos:
         return
-    show_overlay(screens.render_collage(
-        OVERLAY_STAGE, photos, caption="Here are your photos!", status=status))
+    show_overlay(
+        screens.render_collage(
+            OVERLAY_STAGE, photos, caption="Here are your photos!", status=status
+        )
+    )
 
 
-def _upload_worker(session_id, files):
-    # Brand the individual shots here, off the UI thread. Doing it during
-    # capture put four corner logos into the collage (which is built from
-    # these files); doing it before the reveal would hold a blank screen for
-    # several seconds on a Pi 3A+. The reveal redraws from disk on each
-    # status change, so the logo simply shows up on the next redraw.
-    for path in files:
-        if not path.endswith("-collage.jpg"):
-            try:
-                stamp_logo(path, LOGO_PATH, PHOTO_LOGO_WIDTH)
-            except Exception as e:
-                print(f"logo stamp failed for {path}: {e}")
+def _upload_worker(session_id, files, captured_at, queue_persisted):
+    # Branding is idempotent (the JPEG carries a marker), so a retry after a
+    # crash safely resumes the remaining files without stacking logos.
+    branding_failures = stamp_logos_best_effort(
+        individual_photo_paths(files), LOGO_PATH, PHOTO_LOGO_WIDTH
+    )
+    if branding_failures:
+        events.put((
+            "operator_warning",
+            f"Logo branding failed for {len(branding_failures)} photo(s); "
+            "the session was still uploaded.",
+        ))
+
     try:
-        url = uploader.upload_session(files, session_id=session_id)
-        events.put(("upload", session_id, files, "ok", url))
-    except Exception as e:
-        events.put(("upload", session_id, files, "fail", e))
-    finally:
-        with _uploading_lock:
-            _uploading.discard(session_id)
+        url = uploader.upload_session(
+            files, session_id=session_id, captured_at=captured_at
+        )
+        events.put(("upload", session_id, files, queue_persisted, "ok", url))
+    except Exception as exc:
+        events.put(("upload", session_id, files, queue_persisted, "fail", exc))
 
 
 def _collage_done():
@@ -444,10 +517,16 @@ def _upload_grace_expired():
     hide_overlay()
     set_headline(HEADLINE_SAVED)
     button_take_photos.config(state=tk.NORMAL, text=BUTTON_IDLE_TEXT)
-    set_status(
-        "Photos saved! They'll finish uploading in the background — "
-        "scan the party code later to find them."
-    )
+    if state["queue_persisted"]:
+        set_status(
+            "Photos saved! They'll finish uploading in the background — "
+            "scan the party code later to find them."
+        )
+    else:
+        set_status(
+            "Storage warning: direct upload is still running, but automatic retry is unavailable.",
+            ERR,
+        )
     schedule(FAILURE_NOTICE_MS, go_idle)
 
 
@@ -470,76 +549,153 @@ def _advance_after_collage():
         button_take_photos.config(state=tk.NORMAL, text=BUTTON_IDLE_TEXT)
         schedule(SESSION_QR_DISPLAY_MS, go_idle)
     else:
-        # Already in the pending queue (sessions enqueue before uploading);
-        # the periodic retry finishes the job once the wifi is back.
         state["phase"] = "notice"
         hide_overlay()
         set_headline(HEADLINE_SAVED)
         button_take_photos.config(state=tk.NORMAL, text=BUTTON_IDLE_TEXT)
-        set_status(
-            "Saved! Your photos will upload automatically once the wifi is back. "
-            f"({str(payload)[:80]})"
-        )
+        if state["queue_persisted"]:
+            set_status(
+                "Saved! Your photos will upload automatically once the wifi is back. "
+                f"({str(payload)[:80]})"
+            )
+        else:
+            set_status(
+                "Upload failed and the retry queue is unavailable. "
+                f"Photos remain in pics/. ({str(payload)[:80]})",
+                ERR,
+            )
         schedule(FAILURE_NOTICE_MS, go_idle)
 
 
 def poll_events():
-    """Drain events posted by background threads, on the Tk thread."""
-    while True:
+    """Drain background events without letting one storage error kill polling."""
+    try:
+        while True:
+            try:
+                ev = events.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "button":
+                start_session()
+            elif kind == "upload":
+                _, session_id, files, queue_persisted, outcome, payload = ev
+                cleanup_error = None
+                try:
+                    if outcome == "ok" and queue_persisted:
+                        pending.remove(session_id)
+                except Exception as exc:
+                    cleanup_error = exc
+                    _operator_alert.set(f"Upload queue problem: {exc}")
+                    print(f"could not clear uploaded session {session_id}: {exc}")
+                finally:
+                    # Keep ownership through queue cleanup. Retry workers also
+                    # revalidate after claiming, so stale snapshots cannot
+                    # resend a session completed by this foreground upload.
+                    _upload_claims.release(session_id)
+
+                if outcome == "ok":
+                    set_online(True)
+                elif not queue_persisted:
+                    _operator_alert.set(
+                        "A background upload failed without a durable retry record; "
+                        "photos remain in pics/."
+                    )
+
+                if session_id == state["session_id"]:
+                    state["upload"] = (outcome, payload)
+                    if state["phase"] == "collage":
+                        if outcome == "ok":
+                            reveal_status = "Uploaded!"
+                        elif queue_persisted:
+                            reveal_status = "Saved — they'll upload when the wifi is back"
+                        else:
+                            reveal_status = "Upload failed — automatic retry unavailable"
+                        show_reveal(reveal_status)
+                    _advance_after_collage()
+                    if cleanup_error:
+                        set_status(_operator_alert.get(), ERR)
+                elif state["phase"] == "idle":
+                    refresh_pending_status()
+            elif kind == "net":
+                set_online(ev[1])
+            elif kind == "operator_warning":
+                _operator_alert.set(ev[1])
+                if state["phase"] == "idle":
+                    set_status(_operator_alert.get(), ERR)
+            elif kind == "queue_error":
+                _operator_alert.set(f"Upload queue problem: {ev[1]}")
+                set_status(_operator_alert.get(), ERR)
+            elif kind == "retry_done":
+                if len(ev) > 1 and ev[1]:
+                    _operator_alert.set(ev[1])
+                if state["phase"] == "idle":
+                    refresh_pending_status()
+    except Exception as exc:
+        # Tk reports callback exceptions and then stops that callback. Catching
+        # here guarantees GPIO, network, and upload events continue next tick.
+        print(f"event processing error: {exc}")
         try:
-            ev = events.get_nowait()
-        except queue.Empty:
-            break
-        kind = ev[0]
-        if kind == "button":
-            start_session()
-        elif kind == "upload":
-            _, session_id, files, outcome, payload = ev
-            if outcome == "ok":
-                # Confirmed in S3 -- clear it from the crash-safe queue.
-                # (On failure it simply stays queued for the retry loop.)
-                pending.remove(session_id)
-                set_online(True)  # a completed upload is proof, no probe needed
-            if session_id == state["session_id"]:
-                state["upload"] = (outcome, payload)
-                if state["phase"] == "collage":
-                    # Still mid-reveal: say what happened rather than leaving
-                    # "Uploading…" on screen for the rest of the 15 seconds.
-                    show_reveal("Uploaded!" if outcome == "ok"
-                                else "Saved — they'll upload when the wifi is back")
-                _advance_after_collage()
-            elif state["phase"] == "idle":
-                refresh_pending_status()
-        elif kind == "net":
-            set_online(ev[1])
-        elif kind == "retry_done":
-            if state["phase"] == "idle":
-                refresh_pending_status()
-    window.after(EVENT_POLL_MS, poll_events)
+            set_status(f"Booth event error: {exc}", ERR)
+        except Exception:
+            pass
+    finally:
+        window.after(EVENT_POLL_MS, poll_events)
 
 
 # ---- upload retry queue (background thread) ----
 
 def retry_pending_uploads():
-    """Retry any sessions that failed to upload earlier. Photos are never
-    lost on a failed upload -- they stay in pics/ and queued in
-    pics/pending_uploads.json until this succeeds."""
-    for record in pending.load():
-        with _uploading_lock:
-            if record["session_id"] in _uploading:
-                continue  # a live upload owns this session; don't send it twice
-        files = [f for f in record["files"] if os.path.exists(f)]
-        if not files:
-            pending.remove(record["session_id"])  # local files gone, nothing left to retry
-            continue
+    """Retry complete sessions; never call a partial set successful."""
+    try:
+        records = pending.load()
+    except pending.PendingQueueError as exc:
+        events.put(("queue_error", exc))
+        events.put(("retry_done", "Upload queue could not be read; retries are paused."))
+        return
+
+    issues = []
+    for snapshot in records:
+        session_id = snapshot["session_id"]
         try:
-            uploader.upload_session(
-                files, session_id=record["session_id"], event_slug=record["event_slug"]
-            )
-            pending.remove(record["session_id"])
-        except Exception:
-            pass  # still no connection -- leave it queued, try again next interval
-    events.put(("retry_done",))
+            with claimed_current_record(session_id, _upload_claims, pending.load) as current:
+                if current is None:
+                    continue
+
+                missing = [path for path in current["files"] if not os.path.exists(path)]
+                if missing:
+                    issues.append(
+                        f"Session {session_id} is still queued but missing {len(missing)} file(s)."
+                    )
+                    continue
+
+                try:
+                    branding_failures = stamp_logos_best_effort(
+                        individual_photo_paths(current["files"]), LOGO_PATH, PHOTO_LOGO_WIDTH
+                    )
+                    if branding_failures:
+                        issues.append(
+                            f"Logo branding failed for {len(branding_failures)} photo(s); "
+                            "the session uploaded without complete branding."
+                        )
+                    uploader.upload_session(
+                        current["files"],
+                        session_id=session_id,
+                        event_slug=current["event_slug"],
+                        captured_at=current.get("captured_at"),
+                    )
+                    pending.remove(session_id)
+                except pending.PendingQueueError as exc:
+                    issues.append(f"Could not update upload queue: {exc}")
+                except Exception:
+                    pass  # network still unavailable; retain the complete record
+        except pending.PendingQueueError as exc:
+            issues.append(f"Could not re-read upload queue: {exc}")
+
+    message = issues[0] if issues else ""
+    if len(issues) > 1:
+        message += f" (+{len(issues) - 1} more)"
+    events.put(("retry_done", message))
 
 
 # ---- connectivity indicator ----

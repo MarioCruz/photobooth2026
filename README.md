@@ -151,10 +151,15 @@ website base URL, optional logo PNG), then run:
 python3 Photobooth2.py
 ```
 
-If `picamera2` isn't available (e.g. developing off-Pi), `camera.py`
-automatically falls back to generating placeholder photos, so the rest of
-the pipeline (S3 upload, gallery, QR) can be built and tested without
-hardware.
+For development without camera hardware, explicitly set
+`[camera] mock_camera = true`. Production defaults to `false`: if Picamera2 or
+libcamera is unavailable, the booth reports a camera error instead of uploading
+placeholder images to the live gallery.
+
+Run the hardware-free reliability tests with:
+```
+python3 -m unittest discover -s tests -v
+```
 
 ## Changing/adding an event
 

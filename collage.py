@@ -6,6 +6,8 @@ import os
 
 from PIL import Image
 
+STAMP_MARKER = "Photobooth2023 logo applied v1"
+
 
 def load_scaled(path, box):
     """Open a JPEG decoded no larger than needed to fill `box`.
@@ -17,6 +19,15 @@ def load_scaled(path, box):
     img = Image.open(path)
     img.draft("RGB", box)  # no-op for non-JPEG; picks a 1/2, 1/4, 1/8... scale
     return img
+
+
+def individual_photo_paths(image_paths):
+    """Return individual shots without assuming a collage was created.
+
+    Collage generation is best-effort. Filtering by its filename suffix keeps
+    the final real shot visible when collage creation fails.
+    """
+    return [path for path in image_paths if not path.endswith("-collage.jpg")]
 
 
 def save_collage(image_paths, out_path, size=(2048, 1536), gap=24, bg=(20, 20, 20), quality=90):
@@ -69,6 +80,17 @@ def make_collage(image_paths, max_size, gap=12, bg=(20, 20, 20)):
     return collage
 
 
+def stamp_logos_best_effort(image_paths, logo_path, width_frac, anchor="bottom-right"):
+    """Stamp a group and return failures without blocking photo delivery."""
+    failures = []
+    for image_path in image_paths:
+        try:
+            stamp_logo(image_path, logo_path, width_frac, anchor=anchor)
+        except Exception as exc:
+            failures.append((image_path, exc))
+    return failures
+
+
 def stamp_logo(image_path, logo_path, width_frac, anchor="bottom-right"):
     """Paste a PNG logo onto the photo at image_path, in place.
 
@@ -81,10 +103,17 @@ def stamp_logo(image_path, logo_path, width_frac, anchor="bottom-right"):
     logo just works."""
     if not logo_path or not os.path.exists(logo_path):
         return
-    # paste-with-mask works on an RGB canvas; converting an 8MP photo to
-    # RGBA first would cost an extra 8MB on the 512MB Pi for nothing.
-    photo = Image.open(image_path).convert("RGB")
-    logo = Image.open(logo_path).convert("RGBA")
+
+    # Store a marker in the JPEG itself. If the process dies after replacing
+    # the image but before clearing its queue record, the retry can call this
+    # function again without stacking a second logo over the first.
+    with Image.open(image_path) as source:
+        exif = source.getexif()
+        if exif.get(270) == STAMP_MARKER:  # EXIF ImageDescription
+            return
+        photo = source.convert("RGB")
+    with Image.open(logo_path) as source_logo:
+        logo = source_logo.convert("RGBA")
     target_w = max(1, int(photo.width * width_frac))
     target_h = max(1, int(logo.height * target_w / logo.width))
     logo = logo.resize((target_w, target_h), Image.LANCZOS)
@@ -94,6 +123,13 @@ def stamp_logo(image_path, logo_path, width_frac, anchor="bottom-right"):
         margin = int(photo.width * 0.02)  # same visual inset at any resolution
         position = (photo.width - target_w - margin, photo.height - target_h - margin)
     photo.paste(logo, position, logo)
+    exif[270] = STAMP_MARKER
     tmp = image_path + ".tmp"
-    photo.save(tmp, "JPEG", quality=92)
-    os.replace(tmp, image_path)
+    try:
+        photo.save(tmp, "JPEG", quality=92, exif=exif)
+        os.replace(tmp, image_path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass

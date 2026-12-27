@@ -108,25 +108,36 @@ class GalleryUploader:
             CacheControl="no-cache",
         )
 
-    def upload_session(self, image_files, session_id=None, event_slug=None):
+    def upload_session(self, image_files, session_id=None, event_slug=None, captured_at=None):
         """Upload a batch of local photo files, add them to the shared
         event manifest, and return the gallery URL for this session.
 
-        session_id/event_slug can be passed explicitly to retry a session
-        that failed earlier (see pending.py) so it lands in the same event
-        gallery it was originally captured for, even if config.ini has
-        since moved on to a different event.
+        Explicit session/event/capture values make retries idempotent and keep
+        gallery order based on capture time rather than eventual upload time.
+        Legacy queue records infer capture time from their local file mtimes.
         """
         session_id = session_id or uuid.uuid4().hex[:8]
         event_slug = event_slug or self.event_slug
+        if not image_files:
+            raise ValueError("cannot upload a session without photo files")
+        if captured_at is None:
+            mtimes = [os.path.getmtime(path) for path in image_files if os.path.exists(path)]
+            captured_at = min(mtimes) if mtimes else 0
+        captured_at = float(captured_at)
+
         with self._lock:
             manifest = self._load_manifest(event_slug)
             if event_slug == self.event_slug:
                 manifest["title"] = self.event_title  # keep in sync with config.ini
 
-            # Normalize any duplicates left by an interrupted older upload,
-            # then use a set so foreground/retry races stay idempotent.
+            # Normalize duplicates left by interrupted older uploads. Capture
+            # times are stored separately to keep the photos list backward
+            # compatible with existing gallery JavaScript and manifests.
             photos = list(dict.fromkeys(manifest.setdefault("photos", [])))
+            photo_times = manifest.setdefault("photo_captured_at", {})
+            if not isinstance(photo_times, dict):
+                photo_times = {}
+                manifest["photo_captured_at"] = photo_times
             manifest["photos"] = photos
             known_photos = set(photos)
 
@@ -151,7 +162,15 @@ class GalleryUploader:
                 if key not in known_photos:
                     photos.append(key)
                     known_photos.add(key)
+                photo_times.setdefault(key, captured_at)
 
+            def capture_order(photo_key):
+                value = photo_times.get(photo_key, 0)
+                return float(value) if type(value) in (int, float) else 0.0
+
+            # Python's stable sort keeps shots within one session in their
+            # original order while delayed sessions move to capture order.
+            photos.sort(key=capture_order)
             self._save_manifest(event_slug, manifest)
 
         return f"{self.website_base_url}/?event={event_slug}&session={session_id}"

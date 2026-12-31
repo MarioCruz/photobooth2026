@@ -24,9 +24,11 @@ from PIL import Image, ImageTk
 
 import pending
 import screens
+import camera
 from camera import CaptureSequenceError, capture_images
 from collage import (
     individual_photo_paths,
+    collage_size,
     save_collage,
     stamp_logo,
     stamp_logos_best_effort,
@@ -42,7 +44,7 @@ UPLOAD_GRACE_MS = 20 * 1000  # extra wait for a slow upload after the collage, b
 EVENT_POLL_MS = 100  # how often the Tk thread drains events from other threads
 NET_CHECK_MS = 20 * 1000  # how often to re-test that S3 is reachable
 OK = "#4ade80"  # online
-COLLAGE_SAVE_SIZE = (2048, 1536)  # the 4-up grid, saved and uploaded as its own photo
+COLLAGE_SAVE_WIDTH = 2048  # the 4-up grid, saved and uploaded as its own photo
 PHOTO_LOGO_WIDTH = 0.15  # logo width as a fraction of the photo's, lower-right of each shot
 COLLAGE_LOGO_WIDTH = 0.22  # one logo over the middle of the 4-up, not four small corner ones
 # Set from several state transitions, so keep it in one place.
@@ -81,6 +83,13 @@ RESOLUTION = (
     config.getint("camera", "resolution_width", fallback=1920),
     config.getint("camera", "resolution_height", fallback=1080),
 )
+COUNTDOWN = config.getint("camera", "countdown", fallback=3)
+FIRST_COUNTDOWN = config.getint("camera", "first_countdown", fallback=5)
+# "direct": the camera draws the live view itself through the GPU (smooth).
+# "classic": the older, slower live view drawn by this app.
+DIRECT_PREVIEW = config.get("camera", "preview", fallback="direct").strip().lower() != "classic"
+MIRROR_PREVIEW = config.getboolean("camera", "mirror_preview", fallback=True)
+FOCUS = config.get("camera", "focus", fallback="auto")
 LOGO_PATH = config.get("camera", "logo_path", fallback="") or None
 MOCK_CAMERA = config.getboolean("camera", "mock_camera", fallback=False)
 BUTTON_PIN = config.getint("camera", "button_pin", fallback=17)
@@ -141,7 +150,7 @@ HEADER_H = max(110, screen_h // 7)
 FOOTER_H = max(160, screen_h // 5)
 STAGE = (screen_w, screen_h - HEADER_H - FOOTER_H)
 # While posing, the live view takes the whole screen rather than the middle
-# band -- a 4:3 frame inside a 16:9 stage is height-limited, so giving it the
+# band -- the frame inside this shorter stage is height-limited, so giving it the
 # header and footer rows back makes it noticeably bigger to frame yourself in.
 OVERLAY_STAGE = (screen_w, screen_h)
 PREVIEW_SIZE = screens.fit(RESOLUTION, (OVERLAY_STAGE[0] - 16, OVERLAY_STAGE[1] - 16))
@@ -181,7 +190,7 @@ stage_label.place(x=0, y=HEADER_H, width=STAGE[0], height=STAGE[1])
 
 # One full-screen layer, used for both the live view while posing and the
 # reveal afterwards. Taking the whole screen rather than just the middle band
-# is what makes each of them big: a 4:3 frame inside a 16:9 stage is
+# is what makes each of them big: the frame inside a shorter stage is
 # height-limited, so the header and footer rows were pure cost.
 overlay_photo = ImageTk.PhotoImage("RGB", OVERLAY_STAGE)
 overlay_label = tk.Label(window, image=overlay_photo, bg=BG, bd=0, highlightthickness=0)
@@ -356,6 +365,16 @@ def on_preview(frame):
     _redraw_live()
 
 
+def live_overlay(count, shot):
+    """Layer drawn over the camera's own live view (direct preview)."""
+    if shot is not None:
+        return screens.render_live_overlay(OVERLAY_STAGE, None, live["label"], shot)
+    # Half size: the GPU stretches it, and a smaller upload keeps the live
+    # view from hitching each time the number changes.
+    half = (OVERLAY_STAGE[0] // 2, OVERLAY_STAGE[1] // 2)
+    return screens.render_live_overlay(half, count, live["label"])
+
+
 def start_session():
     if state["phase"] not in ("idle", "qr", "notice"):
         return  # ignore presses while capturing/uploading
@@ -385,6 +404,13 @@ def start_session():
             on_shot=on_shot,
             session_id=state["session_id"],
             preview_size=PREVIEW_SIZE,
+            focus=FOCUS,
+            countdown=COUNTDOWN,
+            first_countdown=FIRST_COUNTDOWN,
+            mirror_preview=MIRROR_PREVIEW,
+            overlay=live_overlay if DIRECT_PREVIEW else None,
+            screen_size=OVERLAY_STAGE,
+            on_tick=window.update,
             mock_camera=MOCK_CAMERA,
         )
     except CaptureSequenceError as exc:
@@ -405,7 +431,7 @@ def start_session():
     # collage generation or logo stamping fails.
     try:
         collage_path = save_collage(
-            files, f"pics/{state['session_id']}-collage.jpg", size=COLLAGE_SAVE_SIZE
+            files, f"pics/{state['session_id']}-collage.jpg", size=collage_size(RESOLUTION, COLLAGE_SAVE_WIDTH)
         )
         try:
             stamp_logo(collage_path, LOGO_PATH, COLLAGE_LOGO_WIDTH, anchor="center")
@@ -742,6 +768,11 @@ def periodic_retry():
         t.start()
     window.after(RETRY_INTERVAL_MS, periodic_retry)
 
+
+if DIRECT_PREVIEW and not MOCK_CAMERA:
+    # Several seconds on a Pi 3, paid once here rather than in front of the
+    # first guest. On failure the classic live view is used instead.
+    camera.warm_up_direct_preview()
 
 go_idle()
 blink_arrow()

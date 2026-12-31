@@ -44,7 +44,7 @@ browsed from another event's link.
 
 ## Photos, thumbnails and the gallery
 
-Photos are captured at the sensor's full 8MP (3280x2464). Uploading those
+Photos are captured at about 8MP, 16:9 (3840x2160). Uploading those
 as gallery tiles would mean tens of megabytes before anything appeared on
 a phone, so a ~35KB thumbnail is uploaded beside each photo
 (`<slug>/thumbs/…`) and used for the grid; the full photo is fetched only
@@ -58,6 +58,22 @@ booth. Over HTTPS the viewer shows a one-tap **Save photo** button
 (`navigator.share`, which opens the native share sheet). That API requires
 a secure context, so over plain HTTP the button hides itself and the
 viewer explains the press-and-hold gesture instead.
+
+## Live view, focus and countdown
+
+These `[camera]` settings in `config.ini` are all optional:
+
+- `preview = direct` (default): the camera draws the live view straight to the
+  screen through the GPU, about 30 fps on a Pi 3. It needs `python3-pyqt5` and
+  `python3-opengl`. `preview = classic` uses the older live view drawn by the
+  app (about 12 fps); the app also falls back to it by itself if the direct
+  view cannot start.
+- `mirror_preview = true` (default): the live view is flipped like a mirror.
+  Saved photos, the collage and the gallery are never flipped.
+- `focus = auto` (default) for continuous autofocus on a Camera Module 3, or a
+  fixed lens position in dioptres (`1.0` = 1 m, `0.5` = 2 m).
+- `first_countdown = 5` and `countdown = 3`: seconds counted before the first
+  photo and before each later one.
 
 ## Event logo on the photos
 

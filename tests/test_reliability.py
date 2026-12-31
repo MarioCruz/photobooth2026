@@ -111,7 +111,7 @@ class CameraTests(unittest.TestCase):
     def test_partial_mock_capture_reports_files_already_on_disk(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             camera, "COUNTDOWN_FROM", 0
-        ), mock.patch.object(camera, "HOLD_SECONDS", 0):
+        ), mock.patch.object(camera, "FIRST_COUNTDOWN_FROM", 0), mock.patch.object(camera, "HOLD_SECONDS", 0):
             old_cwd = os.getcwd()
             os.chdir(directory)
             try:
@@ -131,6 +131,34 @@ class CameraTests(unittest.TestCase):
                 self.assertEqual(caught.exception.files, ["pics/partial-0.jpg"])
             finally:
                 os.chdir(old_cwd)
+
+    def test_direct_preview_failure_falls_back_to_classic_live_view(self):
+        classic = mock.Mock(return_value=["pics/x-0.jpg"])
+        with mock.patch.object(camera, "HAVE_PICAMERA2", True), mock.patch.object(
+            camera, "_capture_with_picamera2", classic
+        ), mock.patch.object(camera, "DIRECT_PREVIEW_OK", None), mock.patch.object(
+            camera,
+            "_capture_with_direct_preview",
+            side_effect=camera._DirectPreviewUnavailable("no display"),
+        ) as direct:
+            files = camera.capture_images(
+                1, overlay=lambda count, shot: None, screen_size=(160, 90), session_id="x"
+            )
+            self.assertEqual(files, ["pics/x-0.jpg"])
+            direct.assert_called_once()
+            classic.assert_called_once()
+            self.assertIs(camera.DIRECT_PREVIEW_OK, False)
+
+    def test_live_overlay_is_transparent_except_for_a_reviewed_photo(self):
+        import screens
+
+        self.assertIsNone(screens.render_live_overlay((160, 90)))
+        layer = screens.render_live_overlay((160, 90), 3, "Photo 1 of 4")
+        self.assertEqual(layer.mode, "RGBA")
+        self.assertEqual(layer.getpixel((2, 88))[3], 0)
+        shot = Image.new("RGB", (80, 45), "navy")
+        review = screens.render_live_overlay((160, 90), None, "", shot)
+        self.assertEqual(review.getpixel((2, 88))[3], 255)
 
     def test_picamera_cleanup_runs_when_configure_fails(self):
         class FailingCamera:

@@ -118,10 +118,33 @@ def render_preview(stage, frame, count=None, label=""):
     return img
 
 
+def render_live_overlay(size, count=None, label="", shot=None):
+    """RGBA layer for the camera-drawn live view: the countdown number and
+    'Photo i of n' label on a transparent background, or -- with `shot` -- the
+    photo just taken, opaque. Returns None when there is nothing to draw."""
+    w, h = size
+    if shot is None and count is None and not label:
+        return None
+    if shot is None:
+        img = Image.new("RGBA", size, (0, 0, 0, 0))
+    else:
+        img = Image.new("RGBA", size, BG + (255,))
+        _paste_centered(img, shot, (w // 2, h // 2))
+    d = ImageDraw.Draw(img)
+    if label:
+        _text_centered(d, (w // 2, h // 14), label, font(h // 20), "white", stroke=2, stroke_fill="black")
+    if count is not None:
+        _text_centered(
+            d, (w // 2, h // 2), str(count), font(int(h * 0.55)), "white",
+            stroke=max(4, h // 70), stroke_fill="black",
+        )
+    return img
+
+
 def render_collage(stage, image_files, caption="", status=""):
     """The session's photos in a 2x2 grid, with an optional caption above and
-    status line below. The grid is 4:3 and the screen is not, so the bands cost
-    it very little height -- they sit in space that was letterboxed anyway."""
+    status line below. The grid keeps the photos' shape inside what the caption
+    band leaves."""
     w, h = stage
     cap_h = int(h * 0.13) if caption else 0
     body = (w, h - cap_h)
@@ -137,8 +160,8 @@ def render_collage(stage, image_files, caption="", status=""):
         _text_centered(d, (w // 2, cap_h // 2), caption, font(int(cap_h * 0.55)), FG)
     if status:
         # Tucked into the caption band, left of the centred title. Reserving a
-        # band of its own would cost height, the one dimension a 4:3 grid on a
-        # wide screen is actually short of, and the side letterbox is too
+        # band of its own would cost height, the one dimension the grid
+        # is actually short of, and the side letterbox is too
         # narrow to hold a line of text without running over the photos.
         size = max(14, int(h * 0.026))
         y = cap_h // 2 if cap_h else h - int(size * 1.9)

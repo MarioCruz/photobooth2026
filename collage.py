@@ -30,6 +30,13 @@ def individual_photo_paths(image_paths):
     return [path for path in image_paths if not path.endswith("-collage.jpg")]
 
 
+def collage_size(photo_size, width=2048, gap=24):
+    """Canvas for a 2x2 collage shaped to the photos, so there are no bars."""
+    cell_w = (width - gap * 3) // 2
+    cell_h = cell_w * photo_size[1] // photo_size[0]
+    return (width, cell_h * 2 + gap * 3)
+
+
 def save_collage(image_paths, out_path, size=(2048, 1536), gap=24, bg=(20, 20, 20), quality=90):
     """Write the grid out as a real photo, so guests get the 4-up strip as a
     single shareable image alongside the individual shots. Returns out_path."""

@@ -68,7 +68,8 @@ These `[camera]` settings in `config.ini` are all optional:
   `python3-opengl`. `preview = classic` uses the older live view drawn by the
   app (about 12 fps); the app also falls back to it by itself if the direct
   view cannot start.
-- `mirror_preview = true` (default): the live view is flipped like a mirror.
+- `mirror_preview = true` (default): the live view, and the quick look at each
+  photo just taken, are flipped like a mirror.
   Saved photos, the collage and the gallery are never flipped.
 - `focus = auto` (default) for continuous autofocus on a Camera Module 3, or a
   fixed lens position in dioptres (`1.0` = 1 m, `0.5` = 2 m).

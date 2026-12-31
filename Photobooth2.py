@@ -48,7 +48,7 @@ COLLAGE_SAVE_WIDTH = 2048  # the 4-up grid, saved and uploaded as its own photo
 PHOTO_LOGO_WIDTH = 0.15  # logo width as a fraction of the photo's, lower-right of each shot
 COLLAGE_LOGO_WIDTH = 0.22  # one logo over the middle of the 4-up, not four small corner ones
 # Set from several state transitions, so keep it in one place.
-BUTTON_IDLE_TEXT = "Push Button to Take Photos"
+BUTTON_IDLE_TEXT = "Hold Button to Take Photos"
 
 # Near-black ground: the photos stay the brightest thing on screen and the
 # white QR card reads at a distance. BG/FG/MUTED must match screens.py's RGB
@@ -163,7 +163,7 @@ QR_LIFT_PX = int(0.60 * (screen_h / (_screen_mm_h / 25.4)))
 
 # The header speaks for the current state: telling someone to press the
 # button while they're looking at photos they just took reads as an error.
-HEADLINE_IDLE = (f"Press the button for {NUM_PHOTOS} photos",
+HEADLINE_IDLE = (f"Hold the button for {NUM_PHOTOS} photos",
                  f"Look at the camera — {NUM_PHOTOS} shots, 3-2-1 each")
 HEADLINE_READY = ("Your photos are ready!", "Scan the code to take them home")
 HEADLINE_SAVED = ("Photos saved!", "They'll upload as soon as the wifi is back")
@@ -496,6 +496,12 @@ def show_reveal(status):
     photos = individual_photo_paths(state["files"])
     if not photos:
         return
+    # Show the saved 4-up itself: one logo over the centre. Rebuilding the grid
+    # from the individual shots would show their corner logos four times (or
+    # none, before they are stamped) and never the centred one.
+    collages = [path for path in state["files"] if path.endswith("-collage.jpg")]
+    if collages and os.path.exists(collages[0]):
+        photos = collages[:1]
     show_overlay(
         screens.render_collage(
             OVERLAY_STAGE, photos, caption="Here are your photos!", status=status

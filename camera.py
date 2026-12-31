@@ -83,6 +83,7 @@ def _run_sequence(
     countdowns=None,
     mirror_preview=False,
     wait=time.sleep,
+    mirror_review=False,
 ):
     """Run the countdown/shutter choreography shared by real and mock cameras.
 
@@ -118,7 +119,9 @@ def _run_sequence(
         path, shot = take_photo(i)
         image_files.append(path)
         if on_preview:
-            on_preview(shot)
+            # Shown like the mirror the guest just posed in. Only this
+            # on-screen copy is flipped, never the saved file.
+            on_preview(shot.transpose(Image.FLIP_LEFT_RIGHT) if mirror_review else shot)
             wait(hold)
     return image_files
 
@@ -288,6 +291,7 @@ def _capture_with_direct_preview(
             hold=HOLD_SECONDS,
             countdowns=countdowns,
             wait=wait,
+            mirror_review=mirror_preview,
         )
     except Exception as exc:
         failure = exc
@@ -380,6 +384,7 @@ def _capture_with_picamera2(
             hold=HOLD_SECONDS,
             countdowns=countdowns,
             mirror_preview=mirror_preview,
+            mirror_review=mirror_preview,
         )
     except Exception as exc:
         failure = exc
@@ -442,6 +447,7 @@ def _capture_with_mock(
             hold=0.5,
             countdowns=countdowns,
             mirror_preview=mirror_preview,
+            mirror_review=mirror_preview,
         )
     except Exception as exc:
         _raise_with_captured_files(session_id, exc)
